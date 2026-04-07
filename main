@@ -1,0 +1,1153 @@
+# ==============================
+# SETUP
+# ==============================
+import os
+import json
+from pathlib import Path
+from tqdm import tqdm
+
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+from peft import PeftModel
+
+# --------------------
+# CONFIG
+# --------------------
+BASE_MODEL = "Qwen/Qwen3-14B"
+LORA_PATH = "/mimer/NOBACKUP/groups/naiss2024-22-361/motif_model/emelies/sentimentanalysis/minus/data/v1-20260310-113923/checkpoint-60"
+
+DATA_PATH = "labeled_sentences_id.jsonl"
+OUTPUT_PATH = "2_minus_sentiment_labels.jsonl"
+
+
+MAX_NEW_TOKENS = 1
+
+# Optional: set a writable cache for HF models
+os.environ["TRANSFORMERS_CACHE"] = "/mimer/NOBACKUP/groups/naiss2024-22-361/hf_cache"
+os.makedirs(os.environ["TRANSFORMERS_CACHE"], exist_ok=True)
+
+# ==============================
+# LOAD TOKENIZER + MODEL
+# ==============================
+print("Loading tokenizer...")
+tokenizer = AutoTokenizer.from_pretrained(
+    BASE_MODEL,
+    use_fast=False,
+    local_files_only=False
+)
+
+print("Loading base model...")
+model = AutoModelForCausalLM.from_pretrained(
+    BASE_MODEL,
+    torch_dtype=torch.float16,
+    device_map="auto",
+    local_files_only=False
+)
+
+print("Applying LoRA adapter...")
+model = PeftModel.from_pretrained(
+    model,
+    LORA_PATH,
+    local_files_only=True
+)
+model.eval()
+print("Model ready.")
+
+TEMPERATURE = 0.1
+
+# ==============================
+# GENERATION FUNCTION
+# ==============================
+def generate_output(messages):
+    """Send the stored chat-style message list to the model."""
+    text = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False
+    )
+    inputs = tokenizer(text, return_tensors="pt").to(model.device)
+
+    with torch.no_grad():
+        out = model.generate(
+            **inputs,
+            max_new_tokens=MAX_NEW_TOKENS,
+            temperature=TEMPERATURE
+        )
+
+    gen_ids = out[0][len(inputs.input_ids[0]):]
+    result = tokenizer.decode(gen_ids, skip_special_tokens=True)
+    return result.strip()
+
+
+# ==============================
+# SENTIMENT PARSING
+# ==============================
+def parse_sentiment(text):
+    """
+    Force model output into {-1, 0, 1}.
+    '-' becomes -1, '0' becomes 0, '1' becomes 1.
+    Anything else returns None.
+    """
+    text = text.strip()
+    if text == "-":
+        return -1
+    elif text == "0":
+        return 0
+    elif text == "1":
+        return 1
+    else:
+        return None
+
+
+# ==============================
+# UTILITY: LOAD PROCESSED IDS
+# ==============================
+def load_processed_ids(output_path):
+    """Return a set of IDs that have already been processed in the output JSONL."""
+    processed_ids = set()
+    if Path(output_path).exists():
+        with open(output_path, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    data = json.loads(line)
+                    if "id" in data:
+                        processed_ids.add(data["id"])
+                except json.JSONDecodeError:
+                    continue
+    return processed_ids
+
+
+# ==============================
+# EXTRACT NARRATIVE ID
+# ==============================
+def get_narrative_id(example_id):
+    """
+    From: Xenophon_Ephesiaca_15811
+    To:   Xenophon_Ephesiaca
+    """
+    return example_id.rsplit("_", 1)[0]
+
+
+# ==============================
+# PROCESS JSONL DATA + BUILD ARC
+# ==============================
+def process_jsonl(input_path, output_path):
+    """
+    Read each line, feed messages to the model, write augmented JSONL.
+    Also compute a cumulative sentiment arc per narrative.
+    """
+
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+
+    processed_ids = load_processed_ids(output_path)
+    print(f"{len(processed_ids)} lines already processed. Resuming...")
+
+    # Keep running sentiment totals per narrative
+    sentiment_state = {}
+
+    with input_path.open("r", encoding="utf-8") as fin, \
+         output_path.open("a", encoding="utf-8") as fout:
+
+        for line in tqdm(fin, desc="Processing lines"):
+            data = json.loads(line)
+
+            if data["id"] in processed_ids:
+                continue
+
+            # Extract narrative ID from your ID field
+            narrative_id = get_narrative_id(data["id"])
+
+            messages = data["messages"]
+            raw_output = generate_output(messages)
+            sentiment = parse_sentiment(raw_output)
+
+            # Initialize arc for this narrative
+            if narrative_id not in sentiment_state:
+                sentiment_state[narrative_id] = 0
+
+            # Update cumulative arc
+            if sentiment is not None:
+                sentiment_state[narrative_id] += sentiment
+
+            # Store results
+            data["generated"] = raw_output
+            data["sentiment"] = sentiment
+            data["sentiment_arc"] = sentiment_state[narrative_id]
+            data["narrative_id"] = narrative_id
+
+            fout.write(json.dumps(data, ensure_ascii=False) + "\n")
+            fout.flush()
+
+
+# ==============================
+# DEBUGGING: SHOW FIRST 20 RESULTS
+# ==============================
+def show_first_20_results(output_path):
+    print("\n=== First 20 Model Outputs ===\n")
+    with open(output_path, "r", encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if i >= 20:
+                break
+            obj = json.loads(line)
+            print(
+                f"[{i}] {obj.get('narrative_id')} | "
+                f"sentiment={obj.get('sentiment')} | "
+                f"arc={obj.get('sentiment_arc')} | "
+                f"raw='{obj.get('generated')}'"
+            )
+
+
+# ==============================
+# RUN
+# ==============================
+process_jsonl(DATA_PATH, OUTPUT_PATH)
+show_first_20_results(OUTPUT_PATH)
+
+
+import json
+
+# ==============================
+# CONFIG
+# ==============================
+INPUT_FILE = "2_minus_sentiment_labels.jsonl"
+OUTPUT_FILE = "minus_sentiment_with_sentences.jsonl"
+
+# ==============================
+# PROCESS
+# ==============================
+total = 0
+missing_sentence = 0
+
+with open(INPUT_FILE, "r", encoding="utf-8") as fin, \
+     open(OUTPUT_FILE, "w", encoding="utf-8") as fout:
+
+    for line in fin:
+        if not line.strip():
+            continue
+
+        data = json.loads(line)
+        total += 1
+
+        example_id = data.get("id")
+        narrative_id = data.get("narrative_id")
+        novel_source = data.get("novel_source")
+
+        # Extract sentence from messages
+        sentence = None
+        for msg in data.get("messages", []):
+            if msg.get("role") == "user":
+                sentence = msg.get("content")
+                break
+
+        if sentence is None:
+            missing_sentence += 1
+
+        merged = {
+            "id": example_id,
+            "narrative_id": narrative_id,
+            "novel_source": novel_source,
+            "sentence": sentence,
+            "sentiment": data.get("sentiment"),
+            "sentiment_arc": data.get("sentiment_arc"),
+            "generated": data.get("generated"),
+        }
+
+        fout.write(json.dumps(merged, ensure_ascii=False) + "\n")
+
+# ==============================
+# SUMMARY
+# ==============================
+print("Done.")
+print(f"Total lines processed: {total}")
+print(f"Missing sentences: {missing_sentence}")
+print(f"Output written to: {OUTPUT_FILE}")
+
+
+import json
+import random
+
+# ==============================
+# CONFIG
+# ==============================
+MERGED_FILE = "minus_sentiment_with_sentences.jsonl"
+NUM_SAMPLES = 50
+
+# ==============================
+# LOAD DATA
+# ==============================
+def load_sentences(jsonl_path):
+    """
+    Returns a list of tuples: (sentence_text, sentiment)
+    """
+    sentences = []
+
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            obj = json.loads(line)
+            sentence = obj.get("sentence")
+            sentiment = obj.get("sentiment")
+            if sentence is not None and sentiment is not None:
+                sentences.append((sentence, sentiment))
+    
+    return sentences
+
+# ==============================
+# RANDOM SAMPLE
+# ==============================
+def print_random_samples(sentences, n=50):
+    samples = random.sample(sentences, min(n, len(sentences)))
+
+    print(f"\n=== {len(samples)} Random Sentences with Sentiment ===\n")
+    for i, (sentence, sentiment) in enumerate(samples, start=1):
+        print(f"[{i}] Sentiment: {sentiment} | Sentence: {sentence}\n")
+
+# ==============================
+# RUN
+# ==============================
+all_sentences = load_sentences(MERGED_FILE)
+print_random_samples(all_sentences, NUM_SAMPLES)
+
+
+
+#!/usr/bin/env python3
+
+import json
+from pathlib import Path
+import matplotlib.pyplot as plt
+import pandas as pd
+import seaborn as sns
+import os
+
+# ==============================
+# CONFIG
+# ==============================
+MERGED_FILE = "minus_sentiment_with_sentences.jsonl"
+OUTPUT_DIR = "minus_sentiment_arcs_by_narrative"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ==============================
+# LOAD DATA
+# ==============================
+def load_sentiment_data(jsonl_path):
+    rows = []
+
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+
+
+
+            example_id = obj.get("id")
+            narrative_id = obj.get("novel_source")
+            sentiment_arc = obj.get("sentiment_arc")
+
+            # Extract sentence number from id (used only for sorting)
+            sentence_number = int(example_id.rsplit("_", 1)[-1])
+
+            rows.append({
+                "id": example_id,
+                "novel_source": narrative_id,
+                "global_sentence_number": sentence_number,
+                "sentiment_arc": sentiment_arc
+            })
+
+    return pd.DataFrame(rows)
+
+# ==============================
+# PLOT FUNCTION
+# ==============================
+def plot_per_narrative(df, output_dir):
+    sns.set(style="whitegrid")  # set Seaborn style once
+
+    narratives = df["novel_source"].unique()
+
+    for narrative in narratives:
+        # Filter by narrative and sort by sentence number
+        sub_df = (
+            df[df["novel_source"] == narrative]
+            .sort_values("global_sentence_number")
+            .reset_index(drop=True)
+        )
+
+        # Create local sentence index starting from 0
+        sub_df["local_sentence_index"] = range(len(sub_df))
+
+        # Create figure
+        plt.figure(figsize=(12, 5))
+        plt.plot(
+            sub_df["local_sentence_index"],
+            sub_df["sentiment_arc"],
+            color="royalblue",  # explicit color stabilizes rendering
+            linewidth=1.5
+        )
+        plt.xlabel("Sentence index (per narrative, starting at 0)")
+        plt.ylabel("Sentiment arc")
+        plt.title(f"Sentiment Arc – {narrative}")
+        plt.tight_layout()
+
+        # Save figure
+        file_name = f"{narrative.replace(' ', '_')}_sentiment_arc.png"
+        plt.savefig(Path(output_dir) / file_name, dpi=300)
+
+        # Show interactively
+        plt.show()
+
+        # Close figure to avoid leftover plots
+        plt.close()
+
+    print(f"All plots saved in folder: {output_dir}")
+
+# ==============================
+# RUN
+# ==============================
+df_sentiment = load_sentiment_data(MERGED_FILE)
+
+plot_per_narrative(df_sentiment, OUTPUT_DIR)
+
+
+import json
+from collections import defaultdict
+import matplotlib.pyplot as plt
+from statsmodels.nonparametric.smoothers_lowess import lowess
+from scipy.fftpack import dct, idct
+import numpy as np
+from pathlib import Path
+import os
+
+# ---------------- CONFIG ----------------
+MERGED_FILE = "minus_sentiment_with_sentences.jsonl"
+OUTPUT_DIR = "minus_compare_lowess_dct"
+SHOW_PLOTS = True
+SPAN = 0.05          # LOWESS fraction
+DCT_KEEP_FRACTION = 0.05  # DCT fraction
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ---------------- LOAD DATA ----------------
+def load_sentiment_data(jsonl_path):
+    data_per_narrative = defaultdict(list)
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            obj = json.loads(line)
+            narrative = obj.get("narrative_id")
+            sentence = obj.get("sentence")
+            arc = obj.get("sentiment_arc")
+            if narrative and sentence is not None and arc is not None:
+                data_per_narrative[narrative].append((sentence, arc))
+    return data_per_narrative
+
+# ---------------- DCT SMOOTH ----------------
+def dct_smooth(signal, keep_fraction):
+    n = len(signal)
+    if n < 3:
+        return signal
+    coeffs = dct(signal, norm="ortho")
+    cutoff = int(np.ceil(n * keep_fraction))
+    coeffs[cutoff:] = 0
+    return idct(coeffs, norm="ortho")
+
+# ---------------- APPLY BOTH SMOOTHINGS ----------------
+def smooth_arcs_dual(data_per_narrative, lowess_frac=SPAN, dct_fraction=DCT_KEEP_FRACTION):
+    smoothed_data = {}
+    for narrative, values in data_per_narrative.items():
+        raw_arc = np.array([v[1] for v in values], dtype=float)
+        sentences = [v[0] for v in values]
+
+        # LOWESS smoothing
+        x = np.arange(len(raw_arc))
+        lowess_arc = lowess(raw_arc, x, frac=lowess_frac, it=0, return_sorted=False)
+
+        # DCT smoothing
+        dct_arc = dct_smooth(raw_arc, dct_fraction)
+
+        smoothed_data[narrative] = {
+            "sentences": sentences,
+            "raw": raw_arc,
+            "lowess": lowess_arc,
+            "dct": dct_arc
+        }
+    return smoothed_data
+
+# ---------------- PLOT ----------------
+def plot_dual_arcs(smoothed_data):
+    for narrative, arcs in smoothed_data.items():
+        plt.figure(figsize=(14, 4))
+        plt.plot(arcs["raw"], color="lightgray", alpha=0.5, label="Raw arc")
+        plt.plot(arcs["lowess"], color="blue", linewidth=1.8, label="LOWESS")
+        plt.plot(arcs["dct"], color="red", linewidth=1.8, label="DCT")
+        plt.title(f"Sentiment Arc Comparison: {narrative}")
+        plt.xlabel("Sentence index")
+        plt.ylabel("Cumulative sentiment")
+        plt.legend()
+        plt.tight_layout()
+
+        file_name = f"{narrative.replace(' ', '_')}_lowess_vs_dct.png"
+        plt.savefig(Path(OUTPUT_DIR) / file_name, dpi=300)
+
+        if SHOW_PLOTS:
+            plt.show()
+        plt.close()
+
+# ---------------- RUN ----------------
+data = load_sentiment_data(MERGED_FILE)
+smoothed = smooth_arcs_dual(data)
+plot_dual_arcs(smoothed)
+print(f"\nComparison plots saved to {OUTPUT_DIR}")
+
+
+
+import json
+from collections import defaultdict
+import matplotlib.pyplot as plt
+from pathlib import Path
+import os
+import numpy as np
+from statsmodels.nonparametric.smoothers_lowess import lowess
+
+# ==============================
+# CONFIG
+# ==============================
+MERGED_FILE = "minus_sentiment_with_sentences.jsonl"
+OUTPUT_DIR = "minus_sentiment_arc_smoothed"
+OUTPUT_JSONL = Path(OUTPUT_DIR) / "minus_smoothed_sentiment.jsonl"
+
+LOWESS_FRAC = 0.05
+SHOW_PLOTS = True
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# ==============================
+# LOAD DATA
+# ==============================
+def load_sentiment_data(jsonl_path):
+    data_per_narrative = defaultdict(list)
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            obj = json.loads(line)
+            narrative = obj.get("narrative_id")
+            sentence = obj.get("sentence")
+            arc = obj.get("sentiment_arc")
+            if narrative and sentence is not None and arc is not None:
+                data_per_narrative[narrative].append((sentence, arc))
+    return data_per_narrative
+
+def grid_resample_arc(values, grid_size=100):
+    """
+    Resample a sentiment arc onto a fixed grid of length grid_size.
+    Uses linear interpolation.
+    """
+    n = len(values)
+    if n < 2:
+        return np.zeros(grid_size)
+
+    old_x = np.linspace(0, 1, n)
+    new_x = np.linspace(0, 1, grid_size)
+
+    return np.interp(new_x, old_x, values)
+
+# ==============================
+# LOWESS SMOOTHING
+# ==============================
+def lowess_smooth(signal, frac=LOWESS_FRAC):
+    n = len(signal)
+    if n < 5:
+        return signal
+
+    x = np.arange(n)
+    smoothed = lowess(signal, x, frac=frac, return_sorted=False)
+    return smoothed
+
+def smooth_arcs(data_per_narrative, frac=LOWESS_FRAC, grid_size=100):
+    smoothed_data = {}
+
+    for narrative, values in data_per_narrative.items():
+        sentences = [v[0] for v in values]
+        raw_arc = np.array([v[1] for v in values], dtype=float)
+
+        smoothed_arc = lowess_smooth(raw_arc, frac=frac)
+
+        # grid mapping (fixed size)
+        grid_arc = grid_resample_arc(smoothed_arc, grid_size=grid_size)
+
+        smoothed_data[narrative] = {
+            "sentences": sentences,
+            "raw_arc": raw_arc.tolist(),
+            "smoothed_arc": smoothed_arc.tolist(),
+            "grid_arc": grid_arc.tolist()
+        }
+
+    return smoothed_data
+
+# ==============================
+# PLOT RAW + SMOOTHED
+# ==============================
+def plot_arcs(smoothed_data):
+    for narrative, data in smoothed_data.items():
+
+        raw_arc = data["raw_arc"]
+        smoothed_arc = data["smoothed_arc"]
+
+        n = len(raw_arc)
+
+        # ---- Adaptive figure width ----
+        # scale roughly 1 unit width per ~40 sentences
+        width = max(8, n / 40)
+
+        # also cap it so it doesn't explode
+        width = min(width, 60)
+
+        height = max(4, n / 100)
+
+        plt.figure(figsize=(width, height))
+
+        x = np.arange(n)
+
+        plt.plot(x, raw_arc, alpha=0.4, label="Raw sentiment")
+        plt.plot(x, smoothed_arc, linewidth=2, label="Smoothed")
+
+        plt.title(f"Sentiment Arc: {narrative}")
+        plt.xlabel("Sentence index")
+        plt.ylabel("Sentiment")
+        plt.legend()
+        plt.tight_layout()
+
+        # save before show (optional)
+        file_name = f"{narrative.replace(' ', '_')}_sentiment_arc.png"
+        plt.savefig(Path(OUTPUT_DIR) / file_name, dpi=300)
+
+        if SHOW_PLOTS:
+            plt.show()
+
+        plt.close()
+
+# ==============================
+# SAVE SMOOTHED DATA
+# ==============================
+def save_smoothed_data(smoothed_data, output_path):
+    with open(output_path, "w", encoding="utf-8") as f:
+        for narrative, data in smoothed_data.items():
+
+            sentences = data["sentences"]
+            raw_arc = data["raw_arc"]
+            smoothed_arc = data["smoothed_arc"]
+            grid_arc = data["grid_arc"]
+
+            # save sentence-level rows (no grid zip here)
+            for s, r, sm in zip(sentences, raw_arc, smoothed_arc):
+                out_obj = {
+                    "narrative_id": narrative,
+                    "sentence": s,
+                    "raw_arc": float(r),
+                    "smoothed_arc": float(sm)
+                }
+                f.write(json.dumps(out_obj, ensure_ascii=False) + "\n")
+
+            # (optional) you could also save grid values separately
+# ==============================
+# RUN
+# ==============================
+data = load_sentiment_data(MERGED_FILE)
+smoothed = smooth_arcs(data, frac=LOWESS_FRAC)
+plot_arcs(smoothed)
+save_smoothed_data(smoothed, OUTPUT_JSONL)
+
+print(f"\nLOWESS-smoothed arcs saved to {OUTPUT_JSONL}")
+
+
+
+import json
+from collections import defaultdict
+import numpy as np
+from pathlib import Path
+import pandas as pd
+
+# ==============================
+# CONFIG
+# ==============================
+RAW_FILE = "minus_sentiment_with_sentences.jsonl"
+OUTPUT_CSV = Path("fluctuation_summary_normalized.csv")
+NUM_UNITS = 100  # divide each narrative into 100 normalized segments
+
+# ==============================
+# LOAD RAW SENTIMENT ARCS
+# ==============================
+data_per_narrative = defaultdict(list)
+
+with open(RAW_FILE, "r", encoding="utf-8") as f:
+    for line in f:
+        obj = json.loads(line)
+        narrative = obj.get("narrative_id")
+        arc_value = obj.get("sentiment_arc")
+        if narrative is not None and arc_value is not None:
+            data_per_narrative[narrative].append(float(arc_value))
+
+# ==============================
+# FUNCTION: AVERAGE FLUCTUATION
+# ==============================
+def avg_fluctuation(arc):
+    if len(arc) < 2:
+        return 0.0
+    diffs = np.abs(np.diff(arc))
+    return diffs.mean()
+
+def normalized_fluctuation(arc, num_units=NUM_UNITS):
+    n = len(arc)
+    if n < 2:
+        return 0.0
+    # Interpolate arc to NUM_UNITS points
+    x_old = np.linspace(0, 1, n)
+    x_new = np.linspace(0, 1, num_units)
+    arc_norm = np.interp(x_new, x_old, arc)
+    diffs = np.abs(np.diff(arc_norm))
+    return diffs.mean()
+
+# ==============================
+# COMPUTE SUMMARY
+# ==============================
+summary = []
+
+for narrative, arc in data_per_narrative.items():
+    if len(arc) < 2:
+        continue
+    lowest = min(arc)
+    highest = max(arc)
+    difference = (0 - lowest) + highest
+    final = arc[-1]
+    avg_fluct_sentence = avg_fluctuation(arc)
+    avg_fluct_100 = normalized_fluctuation(arc)
+    
+    summary.append({
+        "narrative_id": narrative,
+        "Lowest": lowest,
+        "Highest": highest,
+        "End": final,
+        "Difference": difference,
+        "AvgFluctPerSentence": avg_fluct_sentence,
+        "AvgFluctPer100Units": avg_fluct_100
+    })
+
+# ==============================
+# SORT BY NORMALIZED FLUCTUATION
+# ==============================
+summary_sorted = sorted(summary, key=lambda x: x["AvgFluctPer100Units"], reverse=True)
+
+# ==============================
+# SAVE TO CSV
+# ==============================
+df = pd.DataFrame(summary_sorted)
+df.to_csv(OUTPUT_CSV, index=False)
+
+print(df)
+print(f"\nSaved summary to {OUTPUT_CSV}")
+
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import json
+import csv
+from pathlib import Path
+
+# --------------------------
+# CONFIG
+# --------------------------
+JSONL_FILE = "minus_sentiment_arc_smoothed/minus_smoothed_sentiment.jsonl"
+CONTEXT_WINDOW = 50
+MIN_CRUX_DISTANCE = 80
+OUTPUT_DIR = Path("experiment_sentiment_analysis_outputs")
+OUTPUT_DIR.mkdir(exist_ok=True, parents=True)
+
+EXCLUDE_EDGES = 50
+TREND_BREAK_WINDOW_PERCENT = 0.05
+# --------------------------
+# LOAD JSONL
+# --------------------------
+rows = []
+with open(JSONL_FILE, "r", encoding="utf-8") as f:
+    for line in f:
+        rows.append(json.loads(line))
+
+df = pd.DataFrame(rows)
+df["smoothed_arc"] = pd.to_numeric(df["smoothed_arc"], errors="coerce")
+
+
+# --------------------------
+# HELPER FUNCTIONS
+# --------------------------
+def extract_crux_context(df, idx, window=CONTEXT_WINDOW):
+    start = max(0, idx - window)
+    end = min(len(df), idx + window + 1)
+    return df.iloc[start:end][["sentence", "smoothed_arc"]].reset_index(drop=True)
+
+
+def _filter_by_distance(candidates, values, min_distance):
+    if not candidates:
+        return []
+    cand_sorted = sorted(candidates, key=lambda i: abs(values[i]), reverse=True)
+    picked = []
+    for i in cand_sorted:
+        if any(abs(i - p) < min_distance for p in picked):
+            continue
+        picked.append(i)
+    return sorted(picked)
+
+
+def detect_launch_point(df_narr,
+                       lookahead=100,
+                       slope_threshold=0.15,
+                       exclude_edges=50):
+    """
+    Return ONE launch point: strongest forward slope.
+    """
+    arc = df_narr["smoothed_arc"].to_numpy(dtype=float)
+    n = len(arc)
+
+    best_idx = None
+    best_slope = 0.0
+
+    for i in range(exclude_edges, n - lookahead):
+        future = arc[i + lookahead] - arc[i]
+        slope = future / lookahead
+
+        if abs(slope) >= slope_threshold and abs(slope) > abs(best_slope):
+            best_slope = slope
+            best_idx = i
+
+    return [best_idx] if best_idx is not None else []
+
+
+def detect_trend_breaks(df_narr,
+                       window_percent=TREND_BREAK_WINDOW_PERCENT,
+                       min_distance=MIN_CRUX_DISTANCE,
+                       exclude_edges=EXCLUDE_EDGES,
+                       abs_threshold=6):
+    """
+    Trend-break detector using absolute delta slope.
+    """
+    arc = df_narr["smoothed_arc"].to_numpy(dtype=float)
+    n = len(arc)
+    window = max(3, int(n * window_percent))
+
+    candidates = []
+
+    for i in range(window, n - window):
+        if i < exclude_edges or i >= n - exclude_edges:
+            continue
+
+        left_mean = np.mean(arc[i-window:i])
+        right_mean = np.mean(arc[i+1:i+1+window])
+        delta_slope = right_mean - left_mean
+
+        if (left_mean < arc[i] > right_mean) or (left_mean > arc[i] < right_mean):
+            if abs(delta_slope) >= abs_threshold:
+                candidates.append(i)
+
+    if not candidates:
+        return []
+
+    # distance filter first (remove near-duplicates)
+    filtered = _filter_by_distance(candidates, arc, min_distance)
+
+    # sort by strength (delta slope approximation via neighborhood)
+    # we approximate strength by absolute local deviation
+    scored = [(i, abs(arc[i] - np.mean(arc[max(0, i-5):i+6]))) for i in filtered]
+
+    scored.sort(key=lambda x: x[1], reverse=True)
+
+    # take only top 4 indices
+    top4 = [i for i, _ in scored[:4]]
+
+    return top4
+
+
+    return _filter_by_distance(candidates, arc, min_distance)
+
+
+def print_crux_diagnostics(narrative, df_narr, cruxes):
+    print("\n" + "="*60)
+    print(f"NARRATIVE: {narrative}")
+    print(f"Sentences: {len(df_narr)}")
+    print(f"Detected trend-break cruxes: {len(cruxes)}")
+    print(f"Crux indices: {cruxes}")
+    print("="*60)
+
+def save_post_launch_context(df_narr, launch_index, window=100):
+    """
+    Save the next `window` sentences after the launch point
+    to a text file for qualitative inspection.
+    """
+    if launch_index is None:
+        return
+
+    start = launch_index
+    end = min(len(df_narr), launch_index + window)
+
+    snippet = df_narr.iloc[start:end]["sentence"].tolist()
+
+    if not snippet:
+        return
+
+    txt_file = OUTPUT_DIR / f"POST_LAUNCH_{launch_index}.txt"
+
+    with open(txt_file, "w", encoding="utf-8") as f:
+        for s in snippet:
+            f.write(s + "\n")
+
+    print(f"Saved post-launch context to {txt_file}")
+# --------------------------
+# PROCESS ALL NARRATIVES
+# --------------------------
+for narrative in df["narrative_id"].unique():
+
+    print(f"\nProcessing narrative: {narrative}")
+    df_narr = df[df["narrative_id"] == narrative].reset_index(drop=True)
+
+    # detect cruxes
+    cruxes = detect_trend_breaks(df_narr)
+    print_crux_diagnostics(narrative, df_narr, cruxes)
+
+    # detect launch (single)
+    launches = detect_launch_point(df_narr)
+    valid_launch = launches[0] if launches else None
+    
+    save_post_launch_context(df_narr, valid_launch)
+    valid_cruxes = [i for i in cruxes if i < len(df_narr)]
+
+    # save CSV
+    csv_file = OUTPUT_DIR / f"CRUXES_{narrative.replace(' ','_')}.csv"
+    with open(csv_file, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["crux_index", "context_index", "sentence", "smoothed_arc"])
+        for idx in valid_cruxes:
+            context_df = extract_crux_context(df_narr, idx)
+            for cidx, row in context_df.iterrows():
+                writer.writerow([idx, cidx, row["sentence"], row["smoothed_arc"]])
+
+    print(f"Saved trend-break CSV to {csv_file}")
+
+    plt.figure(figsize=(14,5))
+    plt.plot(df_narr["smoothed_arc"], alpha=0.6)
+    
+    # plot only the returned cruxes (max 5)
+    if cruxes:
+        plt.scatter(cruxes,
+                    df_narr.loc[cruxes, "smoothed_arc"],
+                    s=80,
+                    label="cruxes")
+    
+    # (optional) launch if you still use it)
+    if valid_launch:
+        plt.scatter(valid_launch,
+                    df_narr.loc[valid_launch, "smoothed_arc"],
+                    marker="x",
+                    s=80,
+                    label="launch")
+    
+    plt.xlabel("Sentence index")
+    plt.ylabel("Smoothed sentiment")
+    plt.title(f"Sentiment Arc: {narrative}")
+    plt.legend()
+    plt.tight_layout()
+
+    png_file = OUTPUT_DIR / f"{narrative.replace(' ','_')}_sentiment.png"
+    plt.savefig(png_file)
+    plt.close()
+
+    print(f"Saved plot to {png_file}")
+
+
+#!/usr/bin/env python3
+"""
+Temporal comparison of smoothed sentiment arcs across narratives.
+
+Input: JSONL with records containing at minimum:
+  - narrative_id
+  - smoothed_arc  (numeric)
+
+Output:
+  - temporal_stats_per_narrative.csv
+  - aggregated_normalized_curve.csv
+  - plots:
+      - similarity_pair_<rank>.png
+      - begin_mid_end_boxplot.png
+"""
+
+import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.metrics.pairwise import cosine_similarity
+import itertools
+
+# ---------- CONFIG ----------
+JSONL_FILE = "minus_sentiment_arc_smoothed/minus_smoothed_sentiment.jsonl"
+OUTPUT_DIR = Path("temporal_comparison_outputs")
+OUTPUT_DIR.mkdir(exist_ok=True)
+
+GRID_POINTS = 100      # resolution for normalized arcs
+SEGMENT_BOUNDS = [0.0, 1/6, 2/6, 3/6, 4/6, 5/6, 1.0]
+SEGMENT_NAMES = [
+    "very_beginning",
+    "early",
+    "early_middle",
+    "late_middle",
+    "late",
+    "very_end"
+]
+
+# ---------- LOAD JSONL ----------
+rows = []
+with open(JSONL_FILE, "r", encoding="utf-8") as fh:
+    for line in fh:
+        if line.strip():
+            rows.append(json.loads(line))
+
+if len(rows) == 0:
+    raise SystemExit("No records found in the JSONL file.")
+
+df = pd.DataFrame(rows)
+if "smoothed_arc" not in df.columns or "narrative_id" not in df.columns:
+    raise SystemExit("JSONL must contain 'narrative_id' and 'smoothed_arc' fields.")
+
+df["smoothed_arc"] = pd.to_numeric(df["smoothed_arc"], errors="coerce")
+df = df.dropna(subset=["smoothed_arc"]).reset_index(drop=True)
+
+# ---------- PREPARE PER-NARRATIVE SERIES ----------
+narratives = {nid: group["smoothed_arc"].to_numpy() for nid, group in df.groupby("narrative_id", sort=False)}
+
+if len(narratives) == 0:
+    raise SystemExit("No narratives found after grouping.")
+
+# ---------- NORMALIZE TIMELINES / INTERPOLATE ----------
+grid = np.linspace(0.0, 1.0, GRID_POINTS)
+interpolated = {}
+for nid, arc in narratives.items():
+    L = len(arc)
+    if L < 2:
+        interpolated[nid] = np.full(GRID_POINTS, arc[0])
+    else:
+        positions = np.linspace(0.0, 1.0, L)
+        interpolated[nid] = np.interp(grid, positions, arc)
+
+# ============================================================
+# ARC SIMILARITY COMPARISON
+# ============================================================
+from scipy.cluster.hierarchy import linkage, fcluster, dendrogram
+from scipy.spatial.distance import pdist, squareform
+
+# ---- stack arcs into matrix ----
+narrative_ids = list(interpolated.keys())
+arc_matrix = np.vstack([interpolated[nid] for nid in narrative_ids])
+
+# ---- compute pairwise distances (cosine) ----
+dist_matrix = pdist(arc_matrix, metric='cosine')
+
+# ---- hierarchical clustering ----
+Z = linkage(dist_matrix, method='average')  # average linkage
+
+# ---- assign groups based on distance threshold ----
+DIST_THRESHOLD = 0.01  # adjust: smaller -> tighter clusters
+labels = fcluster(Z, t=DIST_THRESHOLD, criterion='distance')
+
+# ---- organize narratives by cluster ----
+clusters = {}
+for nid, lbl in zip(narrative_ids, labels):
+    clusters.setdefault(lbl, []).append(nid)
+
+# ---- print cluster membership ----
+print("\nNarrative clusters (distance threshold = {:.2f}):".format(DIST_THRESHOLD))
+for cluster_id, nids_in_cluster in clusters.items():
+    print(f"Cluster {cluster_id} ({len(nids_in_cluster)} narratives):")
+    print("  ", ", ".join(nids_in_cluster))
+print()
+
+# ---- plot each cluster overlapping ----
+plt.style.use("ggplot")
+for cluster_id, nids_in_cluster in clusters.items():
+    fig, ax = plt.subplots(figsize=(12, 6))
+    for nid in nids_in_cluster:
+        ax.plot(grid, interpolated[nid], alpha=0.5, lw=1, label=nid)
+    
+    # cluster mean
+    cluster_mean = np.mean([interpolated[nid] for nid in nids_in_cluster], axis=0)
+    ax.plot(grid, cluster_mean, color="black", lw=2, label="Cluster mean")
+    
+    ax.set_xlabel("Normalized position in narrative")
+    ax.set_ylabel("Smoothed sentiment")
+    ax.set_title(f"Cluster {cluster_id}: {len(nids_in_cluster)} narratives")
+    ax.legend(loc="lower left", fontsize=8, ncol=2)
+    
+    fig.tight_layout()
+    fig.savefig(OUTPUT_DIR / f"cluster_{cluster_id}_overlapping_arcs.png", dpi=150)
+    plt.show()
+    plt.close(fig)
+
+
+
+print(f"Similarity plots saved to {OUTPUT_DIR}")
+
+# ---------- AGGREGATE ACROSS NARRATIVES ----------
+interp_df = pd.DataFrame(interpolated, index=grid)
+agg_mean = interp_df.mean(axis=1)
+agg_std = interp_df.std(axis=1)
+agg_count = interp_df.notna().sum(axis=1)
+
+agg_df = pd.DataFrame({
+    "grid_pos": grid,
+    "mean_smoothed_arc": agg_mean.values,
+    "std_smoothed_arc": agg_std.values,
+    "n": agg_count.values
+})
+agg_df.to_csv(OUTPUT_DIR / "aggregated_normalized_curve.csv", index=False)
+
+# ---------- SEGMENT STATS ----------
+segment_results = []
+per_segment_values = {name: [] for name in SEGMENT_NAMES}
+
+for nid, arc in narratives.items():
+    L = len(arc)
+    if L < 1:
+        continue
+    pos = np.linspace(0.0, 1.0, L)
+    stats = {"narrative_id": nid, "n_sentences": L}
+    for k, name in enumerate(SEGMENT_NAMES):
+        low, high = SEGMENT_BOUNDS[k], SEGMENT_BOUNDS[k+1]
+        mask = (pos >= low) & (pos < high if k < len(SEGMENT_NAMES)-1 else pos <= high)
+        seg_vals = arc[mask]
+        if seg_vals.size == 0:
+            seg_vals = arc[max(0, int(low*(L-1))): min(L, int(np.ceil(high*(L-1)))+1)]
+        stats.update({
+            f"{name}_mean": np.nanmean(seg_vals),
+            f"{name}_median": np.nanmedian(seg_vals),
+            f"{name}_std": np.nanstd(seg_vals),
+            f"{name}_min": np.nanmin(seg_vals),
+            f"{name}_max": np.nanmax(seg_vals),
+            f"{name}_count": seg_vals.size,
+        })
+        per_segment_values[name].append(seg_vals)
+    segment_results.append(stats)
+
+segment_df = pd.DataFrame(segment_results)
+segment_df.to_csv(OUTPUT_DIR / "temporal_stats_per_narrative.csv", index=False)
+
+# ---------- SUMMARY ----------
+summary_lines = [
+    f"Number of narratives analyzed: {len(narratives)}",
+    f"Grid points used for normalization: {GRID_POINTS}",
+    "Per-narrative segment stats saved to: temporal_stats_per_narrative.csv",
+    "Aggregated normalized curve saved to: aggregated_normalized_curve.csv",
+
+]
+
+with open(OUTPUT_DIR / "summary.txt", "w", encoding="utf-8") as fh:
+    fh.write("\n".join(summary_lines))
+
+print("\n".join(summary_lines))
+
+
+
